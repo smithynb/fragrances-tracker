@@ -69,11 +69,10 @@ export function WearLogList({ logs }: WearLogListProps) {
             {formatWearDate(dateLogs[0].wornAt)}
           </p>
           <div className="space-y-3">
-            {dateLogs.map((log, i) => (
+            {dateLogs.map((log) => (
               <div
                 key={log._id}
-                className="group flex items-start gap-3 p-4 rounded-lg border border-border/50 bg-surface hover:border-border transition-all duration-200 animate-fade-up overflow-hidden"
-                style={{ animationDelay: `${(groupIdx * dateLogs.length + i) * 0.05}s` }}
+                className="group flex items-start gap-3 p-4 rounded-lg border border-border/50 bg-surface hover:border-border transition-all duration-200 overflow-hidden"
               >
                 {/* Timeline dot */}
                 <div className="mt-1.5 w-2 h-2 rounded-full bg-accent shrink-0" />
