@@ -94,3 +94,18 @@ describe("BottleDetail markdown wiring", () => {
     );
   });
 });
+
+test("offers a way back when the selected bottle disappears", () => {
+  useQueryMock.mockReturnValue(null);
+  const onClose = vi.fn();
+  const { getByRole } = render(
+    <BottleDetail
+      bottleId={"bottle_1" as Id<"bottles">}
+      onEdit={vi.fn()}
+      onAddWearLog={vi.fn()}
+      onClose={onClose}
+    />,
+  );
+  getByRole("button", { name: /back/i }).click();
+  expect(onClose).toHaveBeenCalledOnce();
+});

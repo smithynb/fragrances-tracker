@@ -54,6 +54,10 @@ export function BottleDetail({
     return (
       <div className="flex flex-col items-center justify-center h-full py-16 px-6">
         <p className="text-text-secondary">Fragrance not found</p>
+        <Button variant="ghost" onClick={onClose} className="mt-4 gap-1.5">
+          <ArrowLeft className="h-4 w-4" />
+          Back to collection
+        </Button>
       </div>
     );
   }

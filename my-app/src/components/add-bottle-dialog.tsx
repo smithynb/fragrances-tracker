@@ -78,15 +78,17 @@ export function AddBottleDialog({ open, onOpenChange, editBottle }: AddBottleDia
   };
 
   const handleAddTag = () => {
-    const newTags = tagInput
-      .split(",")
-      .map((t) => t.trim())
-      .filter(
-        (t) => t.length > 0 && !tags.some((existing) => existing.toLowerCase() === t.toLowerCase()),
-      );
-    if (newTags.length > 0) {
-      setTags([...tags, ...newTags]);
+    const nextTags = [...tags];
+    const seen = new Set(tags.map((tag) => tag.toLowerCase()));
+    for (const value of tagInput.split(",")) {
+      const tag = value.trim();
+      const key = tag.toLowerCase();
+      if (tag && !seen.has(key)) {
+        nextTags.push(tag);
+        seen.add(key);
+      }
     }
+    setTags(nextTags);
     setTagInput("");
   };
 

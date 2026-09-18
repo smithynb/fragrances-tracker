@@ -48,8 +48,8 @@ export function EditWearLogDialog({ open, onOpenChange, log }: EditWearLogDialog
   const validate = (): boolean => {
     const newErrors: Record<string, string> = {};
     const spraysNum = Number(sprays);
-    if (!sprays || isNaN(spraysNum) || spraysNum < 1 || spraysNum > MAX_SPRAYS) {
-      newErrors.sprays = `Must be between 1 and ${MAX_SPRAYS}`;
+    if (!Number.isInteger(spraysNum) || spraysNum < 1 || spraysNum > MAX_SPRAYS) {
+      newErrors.sprays = `Must be a whole number between 1 and ${MAX_SPRAYS}`;
     }
     if (rating) {
       const ratingNum = Number(rating);
