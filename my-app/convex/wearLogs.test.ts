@@ -795,7 +795,7 @@ describe("validation", () => {
     ).rejects.toThrowError("Comment must be at most 2000 characters.");
   });
 
-  test("context at 201 chars is rejected", async () => {
+  test("context outside the preset list is rejected", async () => {
     const t = setupTest();
     const user = await createTestUser(t);
     const bottleId = await addBottle(user.as);
@@ -804,9 +804,9 @@ describe("validation", () => {
         bottleId,
         wornAt: Date.now(),
         sprays: 1,
-        context: "x".repeat(201),
+        context: "Date Night",
       }),
-    ).rejects.toThrowError("Context must be at most 200 characters.");
+    ).rejects.toThrowError("context must be one of: Office, Casual, Formal, Special.");
   });
 
   test("wornAt beyond the future tolerance is rejected", async () => {
@@ -1006,7 +1006,7 @@ describe("updateWearLog validation", () => {
     ).rejects.toThrowError("Comment must be at most 2000 characters.");
   });
 
-  test("context at 201 chars is rejected", async () => {
+  test("context outside the preset list is rejected", async () => {
     const t = setupTest();
     const user = await createTestUser(t);
     const bottleId = await addBottle(user.as);
@@ -1018,9 +1018,9 @@ describe("updateWearLog validation", () => {
     await expect(
       user.as.mutation(api.wearLogs.updateWearLog, {
         wearLogId: logId,
-        context: "x".repeat(201),
+        context: "Date Night",
       }),
-    ).rejects.toThrowError("Context must be at most 200 characters.");
+    ).rejects.toThrowError("context must be one of: Office, Casual, Formal, Special.");
   });
 
   test("wornAt of 0 is rejected", async () => {
@@ -1089,5 +1089,28 @@ describe("updateWearLog validation", () => {
     } finally {
       nowSpy.mockRestore();
     }
+  });
+});
+
+describe("duplicate submits", () => {
+  test("an identical log moments later returns the first one", async () => {
+    const t = setupTest();
+    const user = await createTestUser(t);
+    const bottleId = await user.as.mutation(api.bottles.addBottle, { name: "Imagination" });
+    const log = { bottleId, wornAt: Date.now() - 60_000, sprays: 3 };
+    const first = await user.as.mutation(api.wearLogs.addWearLog, log);
+    const second = await user.as.mutation(api.wearLogs.addWearLog, log);
+    expect(second).toBe(first);
+    expect(await user.as.query(api.wearLogs.listWearLogs)).toHaveLength(1);
+  });
+
+  test("a log with different details is kept", async () => {
+    const t = setupTest();
+    const user = await createTestUser(t);
+    const bottleId = await user.as.mutation(api.bottles.addBottle, { name: "Imagination" });
+    const wornAt = Date.now() - 60_000;
+    await user.as.mutation(api.wearLogs.addWearLog, { bottleId, wornAt, sprays: 3 });
+    await user.as.mutation(api.wearLogs.addWearLog, { bottleId, wornAt, sprays: 4 });
+    expect(await user.as.query(api.wearLogs.listWearLogs)).toHaveLength(2);
   });
 });
