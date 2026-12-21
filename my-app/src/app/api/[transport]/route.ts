@@ -1,185 +1,157 @@
-// src/app/api/[transport]/route.ts
+// MCP server for the fragrance tracker. Each tool forwards to a Convex
+// function in convex/mcp.ts with the server secret and the caller's token
+// hash; Convex resolves the user and does the work.
 import { createMcpHandler, withMcpAuth } from "mcp-handler";
 import { ConvexHttpClient } from "convex/browser";
 import { ConvexError } from "convex/values";
-import type { FunctionArgs } from "convex/server";
 import { api } from "../../../../convex/_generated/api";
-import { verifyMcpToken, McpExtra } from "@/lib/mcp/verify-token";
+import { verifyMcpToken, type McpExtra } from "@/lib/mcp/verify-token";
+import { serverSecret } from "@/lib/mcp/server-env";
 import * as shapes from "@/lib/mcp/tool-schemas";
 
-function convexFor(extra: McpExtra): ConvexHttpClient {
-  const convex = new ConvexHttpClient(process.env.NEXT_PUBLIC_CONVEX_URL!);
-  convex.setAuth(extra.convexToken);
-  return convex;
-}
+const convex = () => new ConvexHttpClient(process.env.NEXT_PUBLIC_CONVEX_URL!);
 
 function errorMessage(error: unknown): string {
   if (error instanceof ConvexError) {
-    const data = error.data as unknown;
+    const data = error.data as { message?: string; retryAfter?: number } | string;
     if (typeof data === "string") return data;
-    if (data && typeof data === "object") {
-      const d = data as { message?: string; kind?: string; retryAfter?: number };
-      if (d.kind === "RateLimited" && typeof d.retryAfter === "number") {
-        return `Rate limited. Retry after ${Math.ceil(d.retryAfter / 1000)}s.`;
-      }
-      if (d.message) return d.message;
+    if (typeof data?.retryAfter === "number") {
+      return `Rate limited. Retry after ${Math.ceil(data.retryAfter / 1000)}s.`;
     }
-    return "Request rejected.";
+    return data?.message ?? "Request rejected.";
   }
   if (error instanceof Error) {
-    // Convex wraps thrown Error messages with call metadata; keep the useful tail.
-    const match = error.message.match(/Uncaught Error: (.*?)(\n|$)/);
-    return match ? match[1] : error.message;
+    // Convex wraps thrown errors with call metadata; keep the useful line.
+    return error.message.match(/Uncaught Error: (.*?)(\n|$)/)?.[1] ?? error.message;
   }
   return "Unknown error.";
 }
 
-type ToolResult = { content: Array<{ type: "text"; text: string }>; isError?: boolean };
-
-async function run(fn: () => Promise<unknown>): Promise<ToolResult> {
+async function run(fn: () => Promise<unknown>) {
   try {
     const data = await fn();
-    return { content: [{ type: "text", text: JSON.stringify(data ?? { ok: true }) }] };
+    return { content: [{ type: "text" as const, text: JSON.stringify(data ?? { ok: true }) }] };
   } catch (error) {
-    return { isError: true, content: [{ type: "text", text: errorMessage(error) }] };
+    return { isError: true, content: [{ type: "text" as const, text: errorMessage(error) }] };
   }
+}
+
+function authOf(authInfo: unknown) {
+  const { tokenHash } = (authInfo as { extra: McpExtra }).extra;
+  return { secret: serverSecret(), tokenHash };
 }
 
 const handler = createMcpHandler(
   (server) => {
-    const extraOf = (authInfo: unknown) =>
-      (authInfo as { extra: McpExtra }).extra;
-
-    // ── Bottles ───────────────────────────────────────────────────────────
     server.registerTool(
       "list_fragrances",
-      { description: "List every fragrance (perfume/cologne) bottle in the user's collection, newest first. Start here to get bottle IDs.", inputSchema: shapes.listBottlesShape },
-      async (_args, { authInfo }) =>
-        run(() => convexFor(extraOf(authInfo)).query(api.bottles.listBottles, {})),
+      {
+        description:
+          "List the user's fragrance (perfume/cologne) collection with wear stats per bottle: wears, sprays, avgRating, lastWornAt. Start here for IDs and for any question about the collection.",
+        inputSchema: shapes.listFragrancesShape,
+      },
+      async (args, { authInfo }) =>
+        run(() => convex().query(api.mcp.listFragrances, { ...authOf(authInfo), ...args })),
     );
     server.registerTool(
       "get_fragrance",
-      { description: "Get one fragrance bottle from the user's collection by ID. Returns null if it doesn't exist or isn't the user's.", inputSchema: shapes.getBottleShape },
+      {
+        description:
+          "Get one fragrance with its stats and recent wears. Returns null if it isn't the user's.",
+        inputSchema: shapes.getFragranceShape,
+      },
       async (args, { authInfo }) =>
-        // IDs arrive as opaque strings from the zod shapes; Convex's arg types
-        // want branded Ids. Cast at the boundary — v.id() stays authoritative.
-        run(() =>
-          convexFor(extraOf(authInfo)).query(
-            api.bottles.getBottle,
-            args as FunctionArgs<typeof api.bottles.getBottle>,
-          ),
-        ),
+        run(() => convex().query(api.mcp.getFragrance, { ...authOf(authInfo), ...args })),
     );
     server.registerTool(
       "add_fragrance",
-      { description: "Add a fragrance (perfume/cologne) bottle to the user's collection. Returns the new bottle ID.", inputSchema: shapes.addBottleShape },
+      {
+        description: "Add a fragrance bottle to the user's collection.",
+        inputSchema: shapes.addFragranceShape,
+      },
       async (args, { authInfo }) =>
-        run(async () => ({
-          bottleId: await convexFor(extraOf(authInfo)).mutation(api.bottles.addBottle, args),
-        })),
+        run(() => convex().mutation(api.mcp.addFragrance, { ...authOf(authInfo), ...args })),
     );
     server.registerTool(
       "update_fragrance",
-      { description: "Update a fragrance bottle in the user's collection. Omit a field to leave it unchanged; pass null to clear it (name cannot be cleared).", inputSchema: shapes.updateBottleShape },
+      {
+        description:
+          "Update a fragrance, including favorite status. Omit a field to keep it; pass null to clear it.",
+        inputSchema: shapes.updateFragranceShape,
+      },
       async (args, { authInfo }) =>
-        run(() =>
-          convexFor(extraOf(authInfo)).mutation(
-            api.bottles.updateBottle,
-            args as FunctionArgs<typeof api.bottles.updateBottle>,
-          ),
-        ),
+        run(() => convex().mutation(api.mcp.updateFragrance, { ...authOf(authInfo), ...args })),
     );
     server.registerTool(
       "delete_fragrance",
-      { description: "Delete a fragrance bottle AND all of its wear logs (cascade). Irreversible — confirm with the user first.", inputSchema: shapes.deleteBottleShape },
+      {
+        description:
+          "Delete a fragrance AND all of its wear history. Can't be undone. Confirm with the user first.",
+        inputSchema: shapes.deleteFragranceShape,
+      },
       async (args, { authInfo }) =>
-        run(() =>
-          convexFor(extraOf(authInfo)).mutation(
-            api.bottles.deleteBottle,
-            args as FunctionArgs<typeof api.bottles.deleteBottle>,
-          ),
-        ),
+        run(() => convex().mutation(api.mcp.deleteFragrance, { ...authOf(authInfo), ...args })),
     );
-    server.registerTool(
-      "toggle_favorite_fragrance",
-      { description: "Toggle the favorite flag on a fragrance bottle in the user's collection.", inputSchema: shapes.toggleFavoriteShape },
-      async (args, { authInfo }) =>
-        run(() =>
-          convexFor(extraOf(authInfo)).mutation(
-            api.bottles.toggleFavorite,
-            args as FunctionArgs<typeof api.bottles.toggleFavorite>,
-          ),
-        ),
-    );
-
-    // ── Wear logs ─────────────────────────────────────────────────────────
     server.registerTool(
       "log_fragrance_wear",
-      { description: "Log that the user wore a fragrance (SOTD / scent of the day). wornAt is epoch milliseconds and must not be in the future.", inputSchema: shapes.addWearLogShape },
-      async (args, { authInfo }) =>
-        run(async () => ({
-          wearLogId: await convexFor(extraOf(authInfo)).mutation(
-            api.wearLogs.addWearLog,
-            args as FunctionArgs<typeof api.wearLogs.addWearLog>,
-          ),
-        })),
+      {
+        description:
+          "Log that the user wore a fragrance (SOTD, scent of the day). Safe to retry: an identical log made moments earlier is returned with duplicate: true instead of a second copy.",
+        inputSchema: shapes.logWearShape,
+      },
+      async ({ bottleId, wornAt, ...rest }, { authInfo }) =>
+        run(() =>
+          convex().mutation(api.mcp.logWear, {
+            ...authOf(authInfo),
+            bottleId,
+            // Whole minutes, like the web form, so a retried "now" matches the first try.
+            wornAt: Math.floor((wornAt ?? Date.now()) / 60_000) * 60_000,
+            ...rest,
+          }),
+        ),
     );
     server.registerTool(
       "update_fragrance_wear",
-      { description: "Update a fragrance wear log. Omit a field to keep it; pass null to clear context/rating/comment.", inputSchema: shapes.updateWearLogShape },
-      async (args, { authInfo }) =>
+      {
+        description:
+          "Update a wear log. Omit a field to keep it; pass null to clear context, rating, or comment.",
+        inputSchema: shapes.updateWearShape,
+      },
+      async ({ wearId, ...rest }, { authInfo }) =>
         run(() =>
-          convexFor(extraOf(authInfo)).mutation(
-            api.wearLogs.updateWearLog,
-            args as FunctionArgs<typeof api.wearLogs.updateWearLog>,
-          ),
+          convex().mutation(api.mcp.updateWear, {
+            ...authOf(authInfo),
+            wearLogId: wearId,
+            ...rest,
+          }),
         ),
     );
     server.registerTool(
       "delete_fragrance_wear",
-      { description: "Delete a single fragrance wear log.", inputSchema: shapes.deleteWearLogShape },
-      async (args, { authInfo }) =>
+      { description: "Delete one wear log.", inputSchema: shapes.deleteWearShape },
+      async ({ wearId }, { authInfo }) =>
         run(() =>
-          convexFor(extraOf(authInfo)).mutation(
-            api.wearLogs.deleteWearLog,
-            args as FunctionArgs<typeof api.wearLogs.deleteWearLog>,
-          ),
+          convex().mutation(api.mcp.deleteWear, { ...authOf(authInfo), wearLogId: wearId }),
         ),
     );
-
-    // ── Insights ──────────────────────────────────────────────────────────
     server.registerTool(
       "list_fragrance_wears",
-      { description: "List the user's fragrance wear history newest-first, optionally filtered by bottle and/or time range (epoch ms). Default limit 100, max 500.", inputSchema: shapes.listWearLogsShape },
+      {
+        description:
+          "List the user's wear history newest first, optionally for one fragrance and/or a date range. Each wear includes the fragrance name.",
+        inputSchema: shapes.listWearsShape,
+      },
       async (args, { authInfo }) =>
-        run(() =>
-          convexFor(extraOf(authInfo)).query(
-            api.insights.listWearLogsFiltered,
-            args as FunctionArgs<typeof api.insights.listWearLogsFiltered>,
-          ),
-        ),
-    );
-    server.registerTool(
-      "get_fragrance_stats",
-      { description: "Fragrance collection stats: per-bottle wears, sprays, avgRating, lastWornAt, plus totals (most/least worn perfumes, favorites, unworn count). Ideal first call for analysis.", inputSchema: shapes.getCollectionStatsShape },
-      async (_args, { authInfo }) =>
-        run(() => convexFor(extraOf(authInfo)).query(api.insights.collectionStats, {})),
-    );
-    server.registerTool(
-      "get_fragrance_collection",
-      { description: "Compact full export of the user's fragrance collection: every perfume/cologne bottle with stats, tags, notes, and N recent wear logs each. Built for one-shot analysis (rotation gaps, seasonal scent patterns, recommendations).", inputSchema: shapes.getCollectionSnapshotShape },
-      async (args, { authInfo }) =>
-        run(() => convexFor(extraOf(authInfo)).query(api.insights.collectionSnapshot, args)),
+        run(() => convex().query(api.mcp.listWears, { ...authOf(authInfo), ...args })),
     );
   },
   {
-    serverInfo: { name: "fragrance-tracker", version: "1.0.0" },
+    serverInfo: { name: "fragrance-tracker", version: "2.0.0" },
     instructions:
-      "Fragrance Tracker manages the user's personal fragrance (perfume/cologne) collection and wear history. " +
-      "Use these tools FIRST whenever the user mentions fragrances, perfumes, colognes, scents, their collection, " +
-      "what they wore or should wear (SOTD, scent of the day), wear logging, or fragrance stats — before web search " +
-      "or general knowledge. All data is user-specific and exists only in this server. " +
-      "Typical flow: get_fragrance_stats or list_fragrances first to get bottle IDs, then detail/mutation tools.",
+      "Fragrance Tracker holds the user's personal fragrance (perfume/cologne) collection and wear history. " +
+      "Use it whenever the user mentions fragrances, perfumes, colognes, scents, their collection, " +
+      "what they wore or should wear (SOTD), or wear stats. The data exists only here. " +
+      "Start with list_fragrances. All dates are ISO 8601.",
   },
   { basePath: "/api", maxDuration: 60 },
 );

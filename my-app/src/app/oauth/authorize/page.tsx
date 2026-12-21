@@ -37,11 +37,11 @@ export default async function AuthorizePage({
   // Rule 1: bad client or redirect_uri → render, NEVER redirect.
   const clientId = str("client_id");
   const redirectUri = str("redirect_uri");
-  const client = clientId
-    ? await fetchQuery(api.oauth.getClientPublic, { clientId })
-    : null;
+  const client = clientId ? await fetchQuery(api.oauth.getClientPublic, { clientId }) : null;
   if (!client) {
-    return <ErrorCard message="Unknown or missing client_id. The connecting app may need to re-register." />;
+    return (
+      <ErrorCard message="Unknown or missing client_id. The connecting app may need to re-register." />
+    );
   }
   if (!redirectUri || !matchesRegisteredRedirect(redirectUri, client.redirectUris)) {
     return <ErrorCard message="The redirect URI does not match this app's registration." />;
@@ -65,7 +65,11 @@ export default async function AuthorizePage({
   }
 
   // Middleware guarantees an authenticated session here.
-  const user = await fetchQuery(api.users.currentUser, {}, { token: await convexAuthNextjsToken() });
+  const user = await fetchQuery(
+    api.users.currentUser,
+    {},
+    { token: await convexAuthNextjsToken() },
+  );
 
   const hidden = (
     <>
@@ -80,13 +84,16 @@ export default async function AuthorizePage({
   return (
     <main className="flex min-h-dvh items-center justify-center bg-bg px-5">
       <div className="w-full max-w-[400px] rounded-2xl border border-border/40 bg-surface/80 p-8">
-        <p className="font-display text-xl tracking-tight text-text">
-          Connect {client.clientName}
-        </p>
+        <p className="font-display text-xl tracking-tight text-text">Connect {client.clientName}</p>
         <p className="mt-2 text-sm leading-relaxed text-text-secondary">
           <span className="font-medium text-text">{client.clientName}</span> wants to read and
           update the fragrance collection and wear history of{" "}
           <span className="font-medium text-text">{user?.email ?? "your account"}</span>.
+        </p>
+        <p className="mt-3 text-xs leading-relaxed text-text-secondary">
+          The app named itself. After you approve, you&apos;ll be sent to{" "}
+          <span className="font-medium text-text">{new URL(redirectUri).origin}</span>. Only approve
+          if you started this connection.
         </p>
         <ul className="mt-4 list-disc pl-5 text-sm text-text-secondary">
           <li>View bottles, wear logs, and collection stats</li>

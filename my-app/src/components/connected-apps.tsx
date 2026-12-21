@@ -32,8 +32,7 @@ export function ConnectedApps() {
     <section>
       <h2 className="font-display text-lg text-text">Connected apps</h2>
       <p className="mt-1 text-sm text-text-secondary">
-        AI agents you have granted access to via OAuth. Revoking stops new requests within 15
-        minutes (until their current token expires).
+        AI assistants you have approved. Revoking cuts off access right away.
       </p>
       {grants === undefined ? (
         <p className="mt-4 text-sm text-text-secondary">Loading…</p>

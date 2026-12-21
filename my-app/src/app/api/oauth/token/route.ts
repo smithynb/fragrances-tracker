@@ -1,21 +1,26 @@
-// src/app/api/oauth/token/route.ts
+// OAuth token endpoint: authorization_code and refresh_token grants. Tokens
+// are opaque random strings; Convex stores only their SHA-256 hashes.
 import { ConvexHttpClient } from "convex/browser";
 import { ConvexError } from "convex/values";
 import { api } from "../../../../../convex/_generated/api";
 import { corsJson, corsPreflight } from "@/lib/mcp/cors";
-import { ACCESS_TOKEN_TTL_SECONDS, mintAccessToken } from "@/lib/mcp/tokens";
-import { randomToken, sha256Hex } from "@/lib/mcp/token-crypto";
+import { clientIp, serverSecret } from "@/lib/mcp/server-env";
 import { computeS256Challenge } from "@/lib/mcp/oauth-validation";
+import {
+  ACCESS_TOKEN_PREFIX,
+  REFRESH_TOKEN_PREFIX,
+  randomToken,
+  sha256Hex,
+} from "@/lib/mcp/token-crypto";
+
+const ACCESS_TOKEN_TTL_SECONDS = 24 * 60 * 60;
+const NO_STORE = { "Cache-Control": "no-store", Pragma: "no-cache" };
 
 function tokenError(error: string, description?: string, status = 400): Response {
   return corsJson(
     { error, ...(description ? { error_description: description } : {}) },
-    { status, headers: { "Cache-Control": "no-store", Pragma: "no-cache" } },
+    { status, headers: NO_STORE },
   );
-}
-
-function clientIp(req: Request): string {
-  return req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? "unknown";
 }
 
 function mapConvexError(error: unknown): Response {
@@ -27,90 +32,84 @@ function mapConvexError(error: unknown): Response {
   throw error;
 }
 
-async function successResponse(
-  grant: { userId: string; grantId: string; scope: string },
-  clientId: string,
-  refreshToken: string,
-): Promise<Response> {
-  const accessToken = await mintAccessToken({
-    userId: grant.userId,
-    grantId: grant.grantId,
-    clientId,
-    scope: grant.scope,
-  });
+async function newTokenPair() {
+  const accessToken = ACCESS_TOKEN_PREFIX + randomToken();
+  const refreshToken = REFRESH_TOKEN_PREFIX + randomToken();
+  return {
+    accessToken,
+    refreshToken,
+    hashes: {
+      accessTokenHash: await sha256Hex(accessToken),
+      refreshTokenHash: await sha256Hex(refreshToken),
+    },
+  };
+}
+
+function success(pair: { accessToken: string; refreshToken: string }, scope: string): Response {
   return corsJson(
     {
-      access_token: accessToken,
+      access_token: pair.accessToken,
       token_type: "Bearer",
       expires_in: ACCESS_TOKEN_TTL_SECONDS,
-      refresh_token: refreshToken,
-      scope: grant.scope,
+      refresh_token: pair.refreshToken,
+      scope,
     },
-    { headers: { "Cache-Control": "no-store", Pragma: "no-cache" } },
+    { headers: NO_STORE },
   );
 }
 
 export async function POST(req: Request) {
-  let form: URLSearchParams;
-  try {
-    form = new URLSearchParams(await req.text());
-  } catch {
-    return tokenError("invalid_request", "Body must be application/x-www-form-urlencoded.");
-  }
-  const grantType = form.get("grant_type");
+  const form = new URLSearchParams(await req.text());
   const convex = new ConvexHttpClient(process.env.NEXT_PUBLIC_CONVEX_URL!);
-  const ip = clientIp(req);
+  const common = { secret: serverSecret(), ip: clientIp(req) };
+  const clientId = form.get("client_id");
+  const pair = await newTokenPair();
 
-  if (grantType === "authorization_code") {
-    const code = form.get("code");
-    const codeVerifier = form.get("code_verifier");
-    const clientId = form.get("client_id");
-    const redirectUri = form.get("redirect_uri");
-    if (!code || !codeVerifier || !clientId || !redirectUri) {
-      return tokenError(
-        "invalid_request",
-        "code, code_verifier, client_id and redirect_uri are required.",
-      );
+  try {
+    switch (form.get("grant_type")) {
+      case "authorization_code": {
+        const code = form.get("code");
+        const codeVerifier = form.get("code_verifier");
+        const redirectUri = form.get("redirect_uri");
+        if (!code || !codeVerifier || !clientId || !redirectUri) {
+          return tokenError(
+            "invalid_request",
+            "code, code_verifier, client_id and redirect_uri are required.",
+          );
+        }
+        const result = await convex.mutation(api.oauth.exchangeAuthCode, {
+          ...common,
+          ...pair.hashes,
+          codeHash: await sha256Hex(code),
+          clientId,
+          redirectUri,
+          codeChallenge: await computeS256Challenge(codeVerifier),
+        });
+        if ("revoked" in result)
+          return tokenError("invalid_grant", "Authorization code already used.");
+        return success(pair, result.scope);
+      }
+      case "refresh_token": {
+        const refreshToken = form.get("refresh_token");
+        if (!refreshToken || !clientId) {
+          return tokenError("invalid_request", "refresh_token and client_id are required.");
+        }
+        const result = await convex.mutation(api.oauth.rotateRefreshToken, {
+          ...common,
+          ...pair.hashes,
+          tokenHash: await sha256Hex(refreshToken),
+          clientId,
+        });
+        if ("revoked" in result)
+          return tokenError("invalid_grant", "Refresh token reuse detected; grant revoked.");
+        return success(pair, result.scope);
+      }
+      default:
+        return tokenError("unsupported_grant_type");
     }
-    const refreshToken = randomToken();
-    try {
-      const result = await convex.mutation(api.oauth.exchangeAuthCode, {
-        codeHash: await sha256Hex(code),
-        clientId,
-        redirectUri,
-        codeChallenge: await computeS256Challenge(codeVerifier),
-        refreshTokenHash: await sha256Hex(refreshToken),
-        ip,
-      });
-      if ("revoked" in result) return tokenError("invalid_grant", "Authorization code already used.");
-      return await successResponse(result, clientId, refreshToken);
-    } catch (error) {
-      return mapConvexError(error);
-    }
+  } catch (error) {
+    return mapConvexError(error);
   }
-
-  if (grantType === "refresh_token") {
-    const refreshToken = form.get("refresh_token");
-    const clientId = form.get("client_id");
-    if (!refreshToken || !clientId) {
-      return tokenError("invalid_request", "refresh_token and client_id are required.");
-    }
-    const newRefreshToken = randomToken();
-    try {
-      const result = await convex.mutation(api.oauth.rotateRefreshToken, {
-        tokenHash: await sha256Hex(refreshToken),
-        newTokenHash: await sha256Hex(newRefreshToken),
-        clientId,
-        ip,
-      });
-      if ("revoked" in result) return tokenError("invalid_grant", "Refresh token reuse detected; grant revoked.");
-      return await successResponse(result, clientId, newRefreshToken);
-    } catch (error) {
-      return mapConvexError(error);
-    }
-  }
-
-  return tokenError("unsupported_grant_type");
 }
 
 export function OPTIONS() {

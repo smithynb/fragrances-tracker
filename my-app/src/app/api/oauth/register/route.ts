@@ -4,14 +4,11 @@ import { ConvexError } from "convex/values";
 import { api } from "../../../../../convex/_generated/api";
 import { corsJson, corsPreflight } from "@/lib/mcp/cors";
 import { randomHex } from "@/lib/mcp/token-crypto";
+import { clientIp, serverSecret } from "@/lib/mcp/server-env";
 import { isValidRedirectUri } from "@/lib/mcp/oauth-validation";
 
 const MAX_REDIRECT_URIS = 10;
 const MAX_URI_LENGTH = 2000;
-
-function clientIp(req: Request): string {
-  return req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? "unknown";
-}
 
 function registrationError(error: string, description: string): Response {
   return corsJson({ error, error_description: description }, { status: 400 });
@@ -58,6 +55,7 @@ export async function POST(req: Request) {
   const convex = new ConvexHttpClient(process.env.NEXT_PUBLIC_CONVEX_URL!);
   try {
     await convex.mutation(api.oauth.registerClient, {
+      secret: serverSecret(),
       clientId,
       clientName,
       redirectUris: uris as string[],

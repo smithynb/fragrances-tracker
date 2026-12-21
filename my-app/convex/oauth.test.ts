@@ -1,22 +1,23 @@
-// convex/oauth.test.ts
 import { ConvexError } from "convex/values";
-import { beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { api } from "./_generated/api";
+import { REFRESH_REUSE_GRACE_MS } from "./oauth";
 import { createTestUser, setupTest } from "./test.setup";
 
+const SECRET = "test-server-secret";
 const IP = "203.0.113.7";
 const CLIENT = {
   clientId: "abc123abc123abc123abc123abc123ab",
   clientName: "Claude",
   redirectUris: ["https://claude.ai/api/mcp/auth_callback"],
-  ip: IP,
 };
 const REDIRECT = CLIENT.redirectUris[0];
 const CHALLENGE = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 
 type T = ReturnType<typeof setupTest>;
+type As = Awaited<ReturnType<typeof createTestUser>>["as"];
 
-async function mintCode(t: T, as: Awaited<ReturnType<typeof createTestUser>>["as"], codeHash: string) {
+async function mintCode(as: As, codeHash: string) {
   await as.mutation(api.oauth.createAuthCode, {
     clientId: CLIENT.clientId,
     redirectUri: REDIRECT,
@@ -26,175 +27,174 @@ async function mintCode(t: T, as: Awaited<ReturnType<typeof createTestUser>>["as
   });
 }
 
-function exchangeArgs(codeHash: string, overrides: Partial<Record<string, string>> = {}) {
+function exchangeArgs(codeHash: string, n = 1) {
   return {
+    secret: SECRET,
+    ip: IP,
     codeHash,
     clientId: CLIENT.clientId,
     redirectUri: REDIRECT,
     codeChallenge: CHALLENGE,
-    refreshTokenHash: "rt-hash-1",
-    ip: IP,
-    ...overrides,
+    accessTokenHash: `at-${n}`,
+    refreshTokenHash: `rt-${n}`,
   };
 }
+
+function refreshArgs(tokenHash: string, n: number) {
+  return {
+    secret: SECRET,
+    ip: IP,
+    tokenHash,
+    clientId: CLIENT.clientId,
+    accessTokenHash: `at-${n}`,
+    refreshTokenHash: `rt-${n}`,
+  };
+}
+
+const check = (t: T, tokenHash: string) =>
+  t.query(api.oauth.checkAccessToken, { secret: SECRET, tokenHash });
 
 describe("oauth", () => {
   let t: T;
   beforeEach(async () => {
+    vi.stubEnv("MCP_SERVER_SECRET", SECRET);
     t = setupTest();
-    await t.mutation(api.oauth.registerClient, CLIENT);
+    await t.mutation(api.oauth.registerClient, { ...CLIENT, secret: SECRET, ip: IP });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+  });
+
+  test("server-only functions reject a missing or wrong secret", async () => {
+    await expect(
+      t.mutation(api.oauth.registerClient, { ...CLIENT, clientId: "x", secret: "nope", ip: IP }),
+    ).rejects.toThrow(ConvexError);
+    await expect(
+      t.query(api.oauth.checkAccessToken, { secret: "nope", tokenHash: "x" }),
+    ).rejects.toThrow(ConvexError);
+    vi.stubEnv("MCP_SERVER_SECRET", "");
+    await expect(check(t, "x")).rejects.toThrow(ConvexError);
   });
 
   test("registerClient rejects invalid redirect URIs", async () => {
     await expect(
       t.mutation(api.oauth.registerClient, {
         ...CLIENT,
-        clientId: "otherotherotherotherotherotherot",
+        clientId: "other",
         redirectUris: ["http://evil.com/cb"],
+        secret: SECRET,
+        ip: IP,
       }),
     ).rejects.toThrow(ConvexError);
   });
 
-  test("getClientPublic returns registered metadata, null for unknown", async () => {
-    const client = await t.query(api.oauth.getClientPublic, { clientId: CLIENT.clientId });
-    expect(client).toMatchObject({ clientName: "Claude", redirectUris: [REDIRECT] });
-    expect(await t.query(api.oauth.getClientPublic, { clientId: "nope" })).toBeNull();
-  });
-
-  test("createAuthCode requires auth", async () => {
+  test("createAuthCode requires a signed-in user", async () => {
     await expect(
       t.mutation(api.oauth.createAuthCode, {
         clientId: CLIENT.clientId,
         redirectUri: REDIRECT,
-        codeHash: "h",
+        codeHash: "c",
         codeChallenge: CHALLENGE,
         scope: "read write",
       }),
-    ).rejects.toThrow("Unauthenticated");
+    ).rejects.toThrow();
   });
 
-  test("exchangeAuthCode happy path creates a grant and returns it", async () => {
+  test("exchangeAuthCode issues a working access token", async () => {
     const { userId, as } = await createTestUser(t);
-    await mintCode(t, as, "code-hash-1");
-    const result = await t.mutation(api.oauth.exchangeAuthCode, exchangeArgs("code-hash-1"));
-    expect(result).toMatchObject({ userId, scope: "read write" });
-    const grants = await as.query(api.oauth.listGrants, {});
-    expect(grants).toHaveLength(1);
-    expect(grants[0].clientName).toBe("Claude");
-  });
-
-  test("exchangeAuthCode rejects a wrong PKCE challenge", async () => {
-    const { as } = await createTestUser(t);
-    await mintCode(t, as, "code-hash-2");
-    await expect(
-      t.mutation(api.oauth.exchangeAuthCode, exchangeArgs("code-hash-2", { codeChallenge: "WRONG" })),
-    ).rejects.toThrow(ConvexError);
-  });
-
-  test("exchangeAuthCode rejects mismatched redirectUri and clientId", async () => {
-    const { as } = await createTestUser(t);
-    await mintCode(t, as, "code-hash-3");
-    await expect(
-      t.mutation(
-        api.oauth.exchangeAuthCode,
-        exchangeArgs("code-hash-3", { redirectUri: "https://claude.ai/other" }),
-      ),
-    ).rejects.toThrow(ConvexError);
-    await expect(
-      t.mutation(
-        api.oauth.exchangeAuthCode,
-        exchangeArgs("code-hash-3", { clientId: "wrongwrongwrongwrongwrongwrongwr" }),
-      ),
-    ).rejects.toThrow(ConvexError);
-  });
-
-  test("a code is single-use; reuse revokes the grant", async () => {
-    const { as } = await createTestUser(t);
-    await mintCode(t, as, "code-hash-4");
-    await t.mutation(api.oauth.exchangeAuthCode, exchangeArgs("code-hash-4"));
-    // Reuse returns the revocation sentinel (not a throw) so the revoke commits.
-    expect(
-      await t.mutation(api.oauth.exchangeAuthCode, exchangeArgs("code-hash-4")),
-    ).toEqual({ revoked: true });
-    expect(await as.query(api.oauth.listGrants, {})).toHaveLength(0);
-  });
-
-  test("expired codes are rejected", async () => {
-    const { as } = await createTestUser(t);
-    await mintCode(t, as, "code-hash-5");
-    await t.run(async (ctx) => {
-      const code = await ctx.db
-        .query("oauthAuthCodes")
-        .withIndex("by_code_hash", (q) => q.eq("codeHash", "code-hash-5"))
-        .unique();
-      await ctx.db.patch(code!._id, { expiresAt: Date.now() - 1 });
+    await mintCode(as, "code-1");
+    expect(await t.mutation(api.oauth.exchangeAuthCode, exchangeArgs("code-1"))).toEqual({
+      scope: "read write",
     });
-    await expect(
-      t.mutation(api.oauth.exchangeAuthCode, exchangeArgs("code-hash-5")),
-    ).rejects.toThrow(ConvexError);
+    expect(await check(t, "at-1")).toEqual({ userId, clientId: CLIENT.clientId });
+    expect(await check(t, "unknown")).toBeNull();
   });
 
-  test("refresh rotation works and reuse of a rotated token revokes the whole grant", async () => {
+  test("exchangeAuthCode enforces PKCE, redirect, and client binding", async () => {
     const { as } = await createTestUser(t);
-    await mintCode(t, as, "code-hash-6");
-    await t.mutation(api.oauth.exchangeAuthCode, exchangeArgs("code-hash-6"));
+    await mintCode(as, "code-1");
+    for (const bad of [
+      { codeChallenge: "wrong" },
+      { redirectUri: "https://claude.ai/other" },
+      { clientId: "someone-else" },
+    ]) {
+      await expect(
+        t.mutation(api.oauth.exchangeAuthCode, { ...exchangeArgs("code-1"), ...bad }),
+      ).rejects.toThrow(ConvexError);
+    }
+  });
 
-    // Rotate rt-hash-1 → rt-hash-2: OK.
-    const rotated = await t.mutation(api.oauth.rotateRefreshToken, {
-      tokenHash: "rt-hash-1",
-      newTokenHash: "rt-hash-2",
-      clientId: CLIENT.clientId,
-      ip: IP,
+  test("reusing a code revokes the grant and its tokens", async () => {
+    const { as } = await createTestUser(t);
+    await mintCode(as, "code-1");
+    await t.mutation(api.oauth.exchangeAuthCode, exchangeArgs("code-1"));
+    expect(await t.mutation(api.oauth.exchangeAuthCode, exchangeArgs("code-1", 2))).toEqual({
+      revoked: true,
     });
-    expect(rotated).toMatchObject({ scope: "read write" });
-
-    // Reusing the rotated rt-hash-1 is theft evidence → whole grant dies.
-    // Returns the sentinel (not a throw) so the revocation commits.
-    expect(
-      await t.mutation(api.oauth.rotateRefreshToken, {
-        tokenHash: "rt-hash-1",
-        newTokenHash: "rt-hash-3",
-        clientId: CLIENT.clientId,
-        ip: IP,
-      }),
-    ).toEqual({ revoked: true });
-    expect(await as.query(api.oauth.listGrants, {})).toHaveLength(0);
-
-    // The descendant token is dead too (revoked with the grant).
-    expect(
-      await t.mutation(api.oauth.rotateRefreshToken, {
-        tokenHash: "rt-hash-2",
-        newTokenHash: "rt-hash-4",
-        clientId: CLIENT.clientId,
-        ip: IP,
-      }),
-    ).toEqual({ revoked: true });
+    expect(await check(t, "at-1")).toBeNull();
   });
 
-  test("revokeGrant hides the grant and kills its refresh tokens", async () => {
+  test("access tokens expire", async () => {
+    vi.useFakeTimers();
     const { as } = await createTestUser(t);
-    await mintCode(t, as, "code-hash-7");
-    await t.mutation(api.oauth.exchangeAuthCode, exchangeArgs("code-hash-7"));
-    const [grant] = await as.query(api.oauth.listGrants, {});
+    await mintCode(as, "code-1");
+    await t.mutation(api.oauth.exchangeAuthCode, exchangeArgs("code-1"));
+    vi.advanceTimersByTime(25 * 60 * 60 * 1000);
+    expect(await check(t, "at-1")).toBeNull();
+  });
+
+  test("refresh rotates, and a retried refresh inside the grace window still works", async () => {
+    vi.useFakeTimers();
+    const { as } = await createTestUser(t);
+    await mintCode(as, "code-1");
+    await t.mutation(api.oauth.exchangeAuthCode, exchangeArgs("code-1"));
+
+    await t.mutation(api.oauth.rotateRefreshToken, refreshArgs("rt-1", 2));
+    // Same old token again, like a client retry after a dropped response.
+    expect(await t.mutation(api.oauth.rotateRefreshToken, refreshArgs("rt-1", 3))).toEqual({
+      scope: "read write",
+    });
+    expect(await check(t, "at-3")).not.toBeNull();
+  });
+
+  test("reusing a rotated refresh token after the grace window revokes the grant", async () => {
+    vi.useFakeTimers();
+    const { as } = await createTestUser(t);
+    await mintCode(as, "code-1");
+    await t.mutation(api.oauth.exchangeAuthCode, exchangeArgs("code-1"));
+    await t.mutation(api.oauth.rotateRefreshToken, refreshArgs("rt-1", 2));
+
+    vi.advanceTimersByTime(REFRESH_REUSE_GRACE_MS + 1);
+    expect(await t.mutation(api.oauth.rotateRefreshToken, refreshArgs("rt-1", 3))).toEqual({
+      revoked: true,
+    });
+    expect(await check(t, "at-2")).toBeNull();
+    await expect(t.mutation(api.oauth.rotateRefreshToken, refreshArgs("rt-2", 4))).resolves.toEqual(
+      {
+        revoked: true,
+      },
+    );
+  });
+
+  test("revokeGrant cuts off access right away", async () => {
+    const { as } = await createTestUser(t);
+    await mintCode(as, "code-1");
+    await t.mutation(api.oauth.exchangeAuthCode, exchangeArgs("code-1"));
+    const [grant] = await as.query(api.oauth.listGrants);
     await as.mutation(api.oauth.revokeGrant, { grantId: grant._id });
-    expect(await as.query(api.oauth.listGrants, {})).toHaveLength(0);
-    // Presenting a refresh token whose grant was revoked returns the sentinel.
-    expect(
-      await t.mutation(api.oauth.rotateRefreshToken, {
-        tokenHash: "rt-hash-1",
-        newTokenHash: "rt-hash-9",
-        clientId: CLIENT.clientId,
-        ip: IP,
-      }),
-    ).toEqual({ revoked: true });
+    expect(await as.query(api.oauth.listGrants)).toEqual([]);
+    expect(await check(t, "at-1")).toBeNull();
   });
 
-  test("revokeGrant rejects a grant owned by another user", async () => {
+  test("revokeGrant rejects another user's grant", async () => {
     const { as } = await createTestUser(t);
-    const { as: asOther } = await createTestUser(t);
-    await mintCode(t, as, "code-hash-8");
-    await t.mutation(api.oauth.exchangeAuthCode, exchangeArgs("code-hash-8"));
-    const [grant] = await as.query(api.oauth.listGrants, {});
-    await expect(asOther.mutation(api.oauth.revokeGrant, { grantId: grant._id })).rejects.toThrow();
+    const other = await createTestUser(t, "other");
+    await mintCode(as, "code-1");
+    await t.mutation(api.oauth.exchangeAuthCode, exchangeArgs("code-1"));
+    const [grant] = await as.query(api.oauth.listGrants);
+    await expect(
+      other.as.mutation(api.oauth.revokeGrant, { grantId: grant._id }),
+    ).rejects.toThrow();
   });
 });

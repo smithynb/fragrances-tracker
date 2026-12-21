@@ -15,6 +15,8 @@
  * │ addWearLog            │ token bucket│ 20/min, burst of 5                   │
  * │ updateWearLog         │ token bucket│ 20/min, burst of 5                   │
  * │ deleteWearLog         │ token bucket│ 20/min, burst of 5                   │
+ * │ oauthRegister         │ token bucket│ 5/hour per IP, burst of 5            │
+ * │ oauthTokenExchange    │ token bucket│ 30/min per IP, burst of 10           │
  * └───────────────────────┴─────────────┴──────────────────────────────────────┘
  *
  * ## How to adjust limits
@@ -42,7 +44,7 @@
  * error and can retry.
  */
 
-import { RateLimiter, MINUTE } from "@convex-dev/rate-limiter";
+import { RateLimiter, MINUTE, HOUR } from "@convex-dev/rate-limiter";
 import { components } from "./_generated/api";
 
 export const rateLimiter = new RateLimiter(components.rateLimiter, {
@@ -81,4 +83,9 @@ export const rateLimiter = new RateLimiter(components.rateLimiter, {
     period: MINUTE,
     capacity: 5,
   },
+
+  // ── MCP OAuth endpoints, keyed by client IP (passed in by the Next routes,
+  // which are the only callers that hold the server secret) ─────────────
+  oauthRegister: { kind: "token bucket", rate: 5, period: HOUR, capacity: 5 },
+  oauthTokenExchange: { kind: "token bucket", rate: 30, period: MINUTE, capacity: 10 },
 });

@@ -44,7 +44,11 @@ export async function approveAuthorization(formData: FormData): Promise<void> {
   const f = readFields(formData);
   // Re-validate everything server-side; hidden form fields are attacker input.
   const client = await fetchQuery(api.oauth.getClientPublic, { clientId: f.clientId });
-  if (!client || !matchesRegisteredRedirect(f.redirectUri, client.redirectUris) || !f.codeChallenge) {
+  if (
+    !client ||
+    !matchesRegisteredRedirect(f.redirectUri, client.redirectUris) ||
+    !f.codeChallenge
+  ) {
     throw new Error("Invalid authorization request.");
   }
 
