@@ -1,4 +1,5 @@
-import { mutation, query } from "./_generated/server";
+import { mutation, query, MutationCtx } from "./_generated/server";
+import { Id } from "./_generated/dataModel";
 import { v } from "convex/values";
 import { getOptionalUserId, getOwnedDoc, getUserId } from "./helpers";
 import { rateLimiter } from "./rateLimits";
@@ -22,8 +23,13 @@ function assertValidBottleInput(args: {
   tags?: string[] | null;
   sizeMl?: number | null;
 }) {
-  if (args.name !== undefined && args.name.length > MAX_NAME_LENGTH) {
-    throw new Error(`Name must be at most ${MAX_NAME_LENGTH} characters.`);
+  if (args.name !== undefined) {
+    if (args.name.trim().length === 0) {
+      throw new Error("Name is required.");
+    }
+    if (args.name.length > MAX_NAME_LENGTH) {
+      throw new Error(`Name must be at most ${MAX_NAME_LENGTH} characters.`);
+    }
   }
   if (args.brand && args.brand.length > MAX_BRAND_LENGTH) {
     throw new Error(`Brand must be at most ${MAX_BRAND_LENGTH} characters.`);
@@ -39,8 +45,16 @@ function assertValidBottleInput(args: {
       throw new Error(`Each tag must be at most ${MAX_TAG_LENGTH} characters.`);
     }
   }
-  if (args.sizeMl !== undefined && args.sizeMl !== null && args.sizeMl > MAX_SIZE_ML) {
-    throw new Error(`Size must be at most ${MAX_SIZE_ML} mL.`);
+  if (args.sizeMl !== undefined && args.sizeMl !== null) {
+    if (!Number.isFinite(args.sizeMl)) {
+      throw new Error("sizeMl must be a finite number.");
+    }
+    if (args.sizeMl <= 0) {
+      throw new Error("sizeMl must be greater than 0.");
+    }
+    if (args.sizeMl > MAX_SIZE_ML) {
+      throw new Error(`Size must be at most ${MAX_SIZE_ML} mL.`);
+    }
   }
 }
 
@@ -76,6 +90,82 @@ export const getBottle = query({
   },
 });
 
+// ── Core writes ──────────────────────────────────────────────────────────────
+// Shared by the web mutations below and the MCP functions in convex/mcp.ts, so
+// both surfaces get the same validation, ownership checks, and rate limits.
+
+export type BottleFields = {
+  name: string;
+  brand?: string;
+  sizeMl?: number;
+  tags?: string[];
+  comments?: string;
+};
+
+export type BottlePatch = {
+  name?: string;
+  brand?: string | null;
+  sizeMl?: number | null;
+  tags?: string[] | null;
+  comments?: string | null;
+  isFavorite?: boolean;
+};
+
+export async function addBottleFor(
+  ctx: MutationCtx,
+  userId: Id<"users">,
+  args: BottleFields,
+): Promise<Id<"bottles">> {
+  assertValidBottleInput(args);
+  await rateLimiter.limit(ctx, "addBottle", { key: userId, throws: true });
+  return await ctx.db.insert("bottles", {
+    userId,
+    name: args.name,
+    brand: args.brand,
+    sizeMl: args.sizeMl,
+    tags: args.tags,
+    comments: args.comments,
+    createdAt: Date.now(),
+  });
+}
+
+export async function updateBottleFor(
+  ctx: MutationCtx,
+  userId: Id<"users">,
+  bottleId: Id<"bottles">,
+  args: BottlePatch,
+): Promise<void> {
+  await rateLimiter.limit(ctx, "updateBottle", { key: userId, throws: true });
+  await getOwnedDoc(ctx, "bottles", bottleId, userId);
+  assertValidBottleInput(args);
+
+  const { isFavorite, ...content } = args;
+  const contentPatch = buildPatch(content);
+  await ctx.db.patch(bottleId, {
+    ...contentPatch,
+    ...(isFavorite !== undefined ? { isFavorite } : {}),
+    // Favoriting is metadata, not a content edit, so it leaves updatedAt alone.
+    ...(Object.keys(contentPatch).length > 0 ? { updatedAt: Date.now() } : {}),
+  });
+}
+
+export async function deleteBottleFor(
+  ctx: MutationCtx,
+  userId: Id<"users">,
+  bottleId: Id<"bottles">,
+): Promise<void> {
+  await rateLimiter.limit(ctx, "deleteBottle", { key: userId, throws: true });
+  await getOwnedDoc(ctx, "bottles", bottleId, userId);
+
+  // Cascade-delete the bottle's wear logs so nothing is left orphaned.
+  const logs = await ctx.db
+    .query("wearLogs")
+    .withIndex("by_bottle", (q) => q.eq("bottleId", bottleId))
+    .collect();
+  await Promise.all(logs.map((log) => ctx.db.delete(log._id)));
+  await ctx.db.delete(bottleId);
+}
+
 // ── Mutations ─────────────────────────────────────────────────────────────────
 
 export const addBottle = mutation({
@@ -86,24 +176,7 @@ export const addBottle = mutation({
     tags: v.optional(v.array(v.string())),
     comments: v.optional(v.string()),
   },
-  handler: async (ctx, args) => {
-    if (args.sizeMl !== undefined && args.sizeMl <= 0) {
-      throw new Error("sizeMl must be greater than 0.");
-    }
-    assertValidBottleInput(args);
-
-    const userId = await getUserId(ctx);
-    await rateLimiter.limit(ctx, "addBottle", { key: userId, throws: true });
-    return await ctx.db.insert("bottles", {
-      userId,
-      name: args.name,
-      brand: args.brand,
-      sizeMl: args.sizeMl,
-      tags: args.tags,
-      comments: args.comments,
-      createdAt: Date.now(),
-    });
-  },
+  handler: async (ctx, args) => addBottleFor(ctx, await getUserId(ctx), args),
 });
 
 export const updateBottle = mutation({
@@ -117,65 +190,22 @@ export const updateBottle = mutation({
     tags: v.optional(v.union(v.array(v.string()), v.null())),
     comments: v.optional(v.union(v.string(), v.null())),
   },
-  handler: async (ctx, args) => {
-    const userId = await getUserId(ctx);
-    await rateLimiter.limit(ctx, "updateBottle", { key: userId, throws: true });
-    await getOwnedDoc(ctx, "bottles", args.bottleId, userId);
-
-    // Validate sizeMl when a real value (not a clear) is being set.
-    if (args.sizeMl !== undefined && args.sizeMl !== null && args.sizeMl <= 0) {
-      throw new Error("sizeMl must be greater than 0.");
-    }
-    assertValidBottleInput(args);
-
-    await ctx.db.patch(args.bottleId, {
-      ...buildPatch({
-        name: args.name,
-        brand: args.brand,
-        sizeMl: args.sizeMl,
-        tags: args.tags,
-        comments: args.comments,
-      }),
-      updatedAt: Date.now(),
-    });
-  },
+  handler: async (ctx, { bottleId, ...args }) =>
+    updateBottleFor(ctx, await getUserId(ctx), bottleId, args),
 });
 
 export const deleteBottle = mutation({
   args: { bottleId: v.id("bottles") },
-  handler: async (ctx, args) => {
-    const userId = await getUserId(ctx);
-    await rateLimiter.limit(ctx, "deleteBottle", { key: userId, throws: true });
-    await getOwnedDoc(ctx, "bottles", args.bottleId, userId);
-
-    // Cascade-delete all wear logs that reference this bottle so no orphaned
-    // records are left behind after the bottle document is removed.
-    const orphanedLogs = await ctx.db
-      .query("wearLogs")
-      .withIndex("by_bottle", (q) => q.eq("bottleId", args.bottleId))
-      .collect();
-
-    await Promise.all(orphanedLogs.map((log) => ctx.db.delete(log._id)));
-
-    await ctx.db.delete(args.bottleId);
-  },
+  handler: async (ctx, args) => deleteBottleFor(ctx, await getUserId(ctx), args.bottleId),
 });
 
 export const toggleFavorite = mutation({
   args: { bottleId: v.id("bottles") },
   handler: async (ctx, args) => {
     const userId = await getUserId(ctx);
-    await rateLimiter.limit(ctx, "toggleFavorite", {
-      key: userId,
-      throws: true,
-    });
-
+    await rateLimiter.limit(ctx, "toggleFavorite", { key: userId, throws: true });
     const bottle = await getOwnedDoc(ctx, "bottles", args.bottleId, userId);
-
-    // Intentionally do NOT touch updatedAt — favoriting is metadata, not a
-    // content edit. Keeps any future "last modified" view honest.
-    await ctx.db.patch(args.bottleId, {
-      isFavorite: !(bottle.isFavorite ?? false),
-    });
+    // Favoriting is metadata, so it leaves updatedAt alone.
+    await ctx.db.patch(args.bottleId, { isFavorite: !(bottle.isFavorite ?? false) });
   },
 });
